@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/metering",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Per-tenant cost-attribution + budget enforcement for multi-tenant runtimes. Consumes handlerMetrics from @absolutejs/sync and spawn/idle/exit events from @absolutejs/runtime; rolls up CPU-ms, bytes egress, hibernation-GB-seconds per tenant; trips a circuit breaker when a per-tenant budget is exceeded.",
   "repository": {
     "type": "git",
@@ -14,7 +14,7 @@
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "type": "module",
-  "license": "BSL-1.1",
+  "license": "BUSL-1.1",
   "author": "Alex Kahn",
   "publishConfig": {
     "access": "public"
