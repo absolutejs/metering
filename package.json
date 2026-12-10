@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/metering",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Per-tenant cost-attribution + budget enforcement for multi-tenant runtimes. Consumes handlerMetrics from @absolutejs/sync and spawn/idle/exit events from @absolutejs/runtime; rolls up CPU-ms, bytes egress, hibernation-GB-seconds per tenant; trips a circuit breaker when a per-tenant budget is exceeded.",
   "repository": {
     "type": "git",
@@ -48,12 +48,11 @@
     }
   },
   "devDependencies": {
-    "@absolutejs/changelog": "^0.6.0",
+    "@absolutejs/changelog": "^0.9.1",
     "@types/bun": "^1.3.14",
     "elysia": "2.0.0-rc.0",
     "exact-mirror": "1.2.4",
     "prettier": "^3.8.3",
-    "typebox": "1.3.16",
     "typescript": "^6.0.3"
   },
   "exports": {
@@ -86,8 +85,8 @@
     "dist"
   ],
   "dependencies": {
-    "@absolutejs/manifest": "^0.9.0",
-    "@sinclair/typebox": "^0.34.0"
+    "@absolutejs/manifest": "^0.10.0",
+    "typebox": "^1.4.8"
   },
   "absolutejs": {
     "manifestContract": 2
