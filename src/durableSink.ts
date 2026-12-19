@@ -1,3 +1,9 @@
+import {
+  recordMeteringFailure,
+  recordMeteringSuccess,
+  recordUsageEvents,
+  startMeteringWait,
+} from "./healthLog";
 import type { MeterEvent, MeterSinkObject } from "./index";
 
 // A meter is only half a billing story: budgets and rolling windows keep a
@@ -18,7 +24,8 @@ export type DurableSinkOptions = {
   /** Flush this long after the first event in a batch, even if still small. */
   flushMs?: number;
   /** Called when a write throws. The events are dropped after this — decide
-   *  here whether to log, alert, or spool them somewhere. Never rethrows into
+   *  here whether to log, alert, or spool them somewhere. Their `requestId`s
+   *  are forgotten, so they can be ingested again. Never rethrows into
    *  the metered call path: losing a meter write must not fail a request. */
   onError?: (error: unknown, events: MeterEvent[]) => void;
   /** How many recent `requestId`s to remember for de-duplication. Retries and
@@ -59,16 +66,45 @@ export const createDurableSink = (options: DurableSinkOptions): DurableSink => {
     timer = null;
   };
 
-  const flush = async () => {
-    clearTimer();
-    if (buffer.length === 0) return;
-    const batch = buffer;
-    buffer = [];
+  const forget = (events: MeterEvent[]) => {
+    for (const event of events)
+      if ("requestId" in event && event.requestId !== undefined)
+        seen.delete(event.requestId);
+  };
+
+  const store = async (batch: MeterEvent[]) => {
+    const done = startMeteringWait("storage");
     try {
       await write(batch);
+      recordMeteringSuccess("storage", "writes");
+      recordUsageEvents(batch.length, 0);
     } catch (error) {
-      onError?.(error, batch);
+      recordMeteringFailure("storage", "writes", error);
+      recordUsageEvents(0, batch.length);
+      forget(batch);
+      try {
+        onError?.(error, batch);
+      } catch (hookError) {
+        console.error("[meter] durable sink onError threw:", hookError);
+      }
+    } finally {
+      done();
     }
+  };
+
+  // Writes that size or age started are still running when a shutdown flushes,
+  // so a flush is over only when all of them are.
+  const writing = new Set<Promise<void>>();
+  const flush = async () => {
+    clearTimer();
+    if (buffer.length > 0) {
+      const batch = buffer;
+      buffer = [];
+      const write_ = store(batch);
+      writing.add(write_);
+      void write_.then(() => writing.delete(write_));
+    }
+    await Promise.all(writing);
   };
 
   const remember = (event: MeterEvent) => {

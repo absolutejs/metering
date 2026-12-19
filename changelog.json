@@ -6,6 +6,72 @@
 			"changes": [
 				{
 					"kind": "fixed",
+					"summary": "`dispose()` waits for sinks that are still writing.",
+					"symbols": [
+						"createMeter"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "`flush()` and `close()` wait for writes that are still running, events whose write failed can be ingested again, and an `onError` that throws no longer ends the process.",
+					"symbols": [
+						"createDurableSink"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "`@absolutejs/metering/health`: eight described health checks for `@absolutejs/health`, covering saved, sent and lost usage, the queue, sinks, budget alerts, values and tenants over budget.",
+					"symbols": [
+						"createMeteringHealthChecks",
+						"clearMeteringHealthLog"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "URLs that match no route are reported as `unmatched`, and a reporter sends at most 200 different names. A scan could use up the collector's names and stop an app's metering.",
+					"symbols": [
+						"createWorkloadMeterReporter",
+						"workloadMeterElysia"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "A value that isn't a number counts as zero. It turned the tenant's total into NaN, which is never over a limit, so its budget was off.",
+					"symbols": [
+						"createMeter"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "A failed delivery is tried again by itself, gives up after `timeoutMs`, and one event the collector refuses no longer blocks the rest.",
+					"symbols": [
+						"createWorkloadMeterReporter",
+						"WorkloadMeterReporterOptions"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Recording never throws. A full queue drops new events and an invalid value counts as zero; both go to `onError`. A metering outage could fail the requests being metered.",
+					"symbols": [
+						"createWorkloadMeterReporter"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "Reported events are accepted by the hosted collector. It takes whole numbers only, so every batch from the Elysia plugin was refused and sent again forever.",
+					"symbols": [
+						"createWorkloadMeterReporter",
+						"workloadMeterElysia"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.9.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
 					"summary": "Builds its manifest with typebox 1.x, which @absolutejs/manifest 0.10 requires; with @sinclair/typebox, tools were refused when called",
 					"symbols": [
 						"manifest"

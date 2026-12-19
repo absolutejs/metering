@@ -192,6 +192,57 @@ The snapshot captures every tenant's usage, tripped state, rolling-window state,
 and the last observation cpuMs baseline so the next observation charges a
 sensible delta instead of jumping to the cumulative-since-process-start value.
 
+### Reporting from a hosted workload
+
+`createWorkloadMeterReporter` never throws into your app and never holds it up.
+A failed delivery is tried again by itself (after 1 s, then up to every minute),
+and gives up on one attempt after `timeoutMs` (10 s). At `maxPending` events new
+ones are dropped and `onError` is called once. An event the collector refuses
+(400, 413, 422) is left out so it can't block the others.
+
+Events are sent in the form the hosted collector accepts: whole milliseconds and
+bytes, at most an hour each, plain characters in names. After 200 different
+names the rest are reported as `other`, and the Elysia plugin reports URLs that
+match no route as `unmatched`, so a scan of your site can't use up the names.
+
+### Saving usage
+
+`createDurableSink` writes in batches. `flush()` and `close()` wait for every
+write that is still running. Events whose write failed go to `onError` and can be
+ingested again.
+
+## Health checks
+
+`@absolutejs/metering/health` gives a status page its checks, for
+[`@absolutejs/health`](https://github.com/absolutejs/health):
+
+```ts
+import { createHealthChecker } from "@absolutejs/health";
+import { createMeteringHealthChecks } from "@absolutejs/metering/health";
+
+const checker = createHealthChecker({ checks: createMeteringHealthChecks() });
+```
+
+| Check                    | Warns                                                                     | Fails                                                      |
+| ------------------------ | ------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `metering_storage`       | 1% of a durable sink's writes failed, or one hasn't finished for a minute | 3 in a row or half of them; at once for a refused password |
+| `metering_delivery`      | the same, for deliveries to the collector                                 | the same; at once for a refused token                      |
+| `metering_lost_usage`    | any usage was dropped for good, in the last hour                          | half of at least 20 events                                 |
+| `metering_backlog`       | the reporter's queue is half full                                         | 90% full                                                   |
+| `metering_sinks`         | a sink threw or rejected (each is judged by itself)                       | 3 in a row or half of them                                 |
+| `metering_budget_alerts` | `onBreach` threw or rejected                                              | 3 in a row or half of them                                 |
+| `metering_values`        | a usage value wasn't a number and counted as zero                         | never                                                      |
+| `metering_budgets`       | half of at least 20 tenants are over their budget                         | never                                                      |
+
+All of them are for the team; `describe` can make one public. Everything records
+as it runs, quiet is never broken, and messages never hold tenants, names or
+error text.
+
+Options: `windowMs` (5 min), `failAfter` (3), `warnShare` (0.01),
+`warnTrippedShare` (0.5), `stuckAfterMs` (1 min), `graceMs` (2 min after start,
+while a failing check passes with `observed.wouldBe`), `exclude`, `describe` and
+`group`. The log is per process: each instance reports what it saw itself.
+
 ## Architectural role
 
 - **`@absolutejs/sync`** — emits `handlerMetrics` records on every sandboxed mutation.
