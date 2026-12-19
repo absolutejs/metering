@@ -20,6 +20,13 @@
  * `restore()` for survival across shard restarts.
  */
 
+import {
+  recordMeteringFailure,
+  recordMeteringProblem,
+  recordMeteringSuccess,
+  trackMeter,
+} from "./healthLog";
+
 export type HandlerMeterEvent = {
   type: "handler";
   /** Tenant id — the bill-payer for this event. */
@@ -242,6 +249,41 @@ export type MeterSink =
 const isSinkObject = (sink: MeterSink): sink is MeterSinkObject =>
   typeof sink === "object" && sink !== null && "ingest" in sink;
 
+/* One value that isn't a number would turn a tenant's total into NaN, and NaN
+ * is never over a limit: the budget would be off until the next restart. */
+const NUMBERS = [
+  "bytesIn",
+  "bytesOut",
+  "cacheReadInputTokens",
+  "cacheWriteInputTokens",
+  "costMicros",
+  "cpuMs",
+  "durationMs",
+  "heapBytes",
+  "hibernationGbSeconds",
+  "inputTokens",
+  "outputTokens",
+  "rssBytes",
+  "toolCalls",
+  "turns",
+];
+const withNumbers = (event: MeterEvent): MeterEvent => {
+  const broken = NUMBERS.filter((name) => {
+    const value: unknown = Reflect.get(event, name);
+
+    if (value === undefined || value === null) return false;
+
+    return typeof value !== "number" || !Number.isFinite(value);
+  });
+  if (broken.length === 0) return event;
+  recordMeteringProblem("values", "meter", "error");
+
+  return {
+    ...event,
+    ...Object.fromEntries(broken.map((name) => [name, 0])),
+  };
+};
+
 const ingestOf = (sink: MeterSink) => (isSinkObject(sink) ? sink.ingest : sink);
 
 export const consoleSink: MeterSink = (event) => {
@@ -390,6 +432,8 @@ export const createMeter = (options: MeterOptions = {}): Meter => {
   /** Per-tenant last-seen cumulative process cpuMs, for computing observation deltas. */
   const lastProcessCpu = new Map<string, number>();
   let disposed = false;
+  /* Sinks still writing, so a shutdown can wait for them. */
+  const ingesting = new Set<Promise<void>>();
 
   const budgetFor = (tenant: string): Budget =>
     budgets[tenant] ?? budgets["*"] ?? {};
@@ -420,26 +464,39 @@ export const createMeter = (options: MeterOptions = {}): Meter => {
     try {
       const ret = onBreach(breach);
       if (ret && typeof (ret as Promise<void>).then === "function") {
-        (ret as Promise<void>).catch((error) => {
-          console.error("[meter] async onBreach rejected:", error);
-        });
-      }
+        (ret as Promise<void>).then(
+          () => recordMeteringSuccess("alerts", "onBreach"),
+          (error) => {
+            recordMeteringFailure("alerts", "onBreach", error);
+            console.error("[meter] async onBreach rejected:", error);
+          },
+        );
+      } else recordMeteringSuccess("alerts", "onBreach");
     } catch (error) {
+      recordMeteringFailure("alerts", "onBreach", error);
       console.error("[meter] onBreach threw:", error);
     }
   };
 
   const fanOut = (event: MeterEvent) => {
-    for (const sink of sinks) {
+    for (const [index, sink] of sinks.entries()) {
+      const key = String(index);
       const ingest = ingestOf(sink);
       try {
         const ret = ingest(event);
         if (ret && typeof (ret as Promise<void>).then === "function") {
-          (ret as Promise<void>).catch((error) => {
-            console.error("[meter] async sink rejected:", error);
-          });
-        }
+          const ingested = (ret as Promise<void>).then(
+            () => recordMeteringSuccess("sinks", key),
+            (error) => {
+              recordMeteringFailure("sinks", key, error);
+              console.error("[meter] async sink rejected:", error);
+            },
+          );
+          ingesting.add(ingested);
+          void ingested.then(() => ingesting.delete(ingested));
+        } else recordMeteringSuccess("sinks", key);
       } catch (error) {
+        recordMeteringFailure("sinks", key, error);
         console.error("[meter] sink threw:", error);
       }
     }
@@ -512,9 +569,11 @@ export const createMeter = (options: MeterOptions = {}): Meter => {
     return fresh;
   };
 
-  const record: Meter["record"] = (event) => {
+  const record: Meter["record"] = (source) => {
     if (disposed) return;
-    const at = event.at ?? clock();
+    const event = withNumbers(source);
+    const at =
+      event.at !== undefined && Number.isFinite(event.at) ? event.at : clock();
     const usage = ensureUsage(event.tenant);
     usage.lastAt = at;
 
@@ -558,14 +617,18 @@ export const createMeter = (options: MeterOptions = {}): Meter => {
       // observation.cpuMs is CUMULATIVE since spawn. Charge the delta since
       // the last observation; ignore on first sight (we don't know the start).
       const prior = lastProcessCpu.get(event.tenant);
-      if (prior !== undefined && event.cpuMs >= prior) {
-        usage.processCpuMs += event.cpuMs - prior;
+      // An unreadable counter says nothing: charge nothing and keep the baseline.
+      const cpuMs = Number.isFinite(Reflect.get(source, "cpuMs"))
+        ? event.cpuMs
+        : (prior ?? 0);
+      if (prior !== undefined && cpuMs >= prior) {
+        usage.processCpuMs += cpuMs - prior;
       } else if (prior === undefined) {
         // Establish a baseline without charging — the runtime emits the first
         // observation some interval after spawn, so any earlier CPU is sunk.
-        usage.processCpuMs += event.cpuMs;
+        usage.processCpuMs += cpuMs;
       }
-      lastProcessCpu.set(event.tenant, event.cpuMs);
+      lastProcessCpu.set(event.tenant, cpuMs);
       if (event.rssBytes > usage.processRssBytesPeak) {
         usage.processRssBytesPeak = event.rssBytes;
       }
@@ -638,6 +701,12 @@ export const createMeter = (options: MeterOptions = {}): Meter => {
     return false;
   };
 
+  const gauge = () => ({
+    tenants: usageMap.size,
+    tripped: [...trippedSet].filter(isStillTripped).length,
+  });
+  const untrack = trackMeter(gauge);
+
   return {
     allow: (tenant) => !isStillTripped(tenant),
     budget: budgetFor,
@@ -652,6 +721,8 @@ export const createMeter = (options: MeterOptions = {}): Meter => {
     dispose: async () => {
       if (disposed) return;
       disposed = true;
+      untrack();
+      await Promise.all(ingesting);
       // Flush every sink that supports it, then close.
       for (const sink of sinks) {
         if (!isSinkObject(sink)) continue;
@@ -659,6 +730,7 @@ export const createMeter = (options: MeterOptions = {}): Meter => {
           try {
             await sink.flush();
           } catch (error) {
+            recordMeteringFailure("sinks", String(sinks.indexOf(sink)), error);
             console.error("[meter] sink.flush rejected:", error);
           }
         }
