@@ -1,125 +1,161 @@
-import { describe, expect, test } from "bun:test";
+import { test, expect } from "bun:test";
 import { Elysia } from "elysia";
 import { workloadMeterElysia } from "../src/elysia";
 import {
-  createWorkloadMeterReporter,
-  type WorkloadMeterWireEvent,
+  createWorkloadMeterReporter as reporter,
+  type WorkloadMeterReporterOptions,
 } from "../src/reporter";
-
-type Delivery = { events: WorkloadMeterWireEvent[]; source_id: string };
-
-describe("workload metering reporter", () => {
-  test("batches ordered cursor-fenced handler and request events", async () => {
-    const deliveries: Delivery[] = [];
-    const reporter = createWorkloadMeterReporter({
-      batchSize: 2,
-      endpoint: "http://host/v1/workloads/project/meter-events",
-      fetch: async (_input, init) => {
-        deliveries.push(JSON.parse(String(init?.body)) as Delivery);
-
-        return new Response(null, { status: 202 });
-      },
-      flushIntervalMs: 60_000,
-      sourceId: "11111111-1111-4111-8111-111111111111",
-      token: "project-scoped-token",
-    });
-    reporter.handlerMetrics({
-      cpuMs: 3,
-      durationMs: 5,
-      mutationName: "createOrder",
+import { fixture } from "./fixture";
+const base = {
+  endpoint: "https://host.invalid/events",
+  sourceId: "s",
+  tenant: "t",
+  token: "secret",
+  durableIdempotency: true as const,
+  flushIntervalMs: 60000,
+};
+const input = {
+  kind: "request" as const,
+  name: "/a",
+  eventId: "first",
+  durationMs: 1,
+  at: 10,
+  ok: true,
+};
+const ack = (cursor: number, source_id = "s") =>
+  Response.json({ source_id, acknowledgedRequestCursor: cursor });
+test("reject wrong, oversized and missing acknowledgements and resume identical cursor on restart", async () => {
+  await using f = fixture();
+  const bodies: string[] = [];
+  const replies = [
+    ack(1, "other"),
+    ack(0),
+    ack(2),
+    new Response("x".repeat(4097)),
+    new Response(null, { status: 204 }),
+    new Response(null, { status: 422 }),
+  ];
+  const options: WorkloadMeterReporterOptions = {
+    ...base,
+    ledger: f.ledger,
+    fetch: async (_, init) => {
+      expect(init?.redirect).toBe("error");
+      bodies.push(String(init?.body));
+      return replies.shift() ?? ack(1);
+    },
+  };
+  const a = reporter(options);
+  expect(await a.record(input)).toBe(1);
+  for (let i = 0; i < 5; i++)
+    await expect(a.flush()).rejects.toThrow("acknowledgement");
+  await expect(a.dispose()).rejects.toThrow();
+  const b = reporter(options);
+  await b.flush();
+  expect(new Set(bodies).size).toBe(1);
+  expect(bodies.length).toBe(7);
+  expect(await b.record(input)).toBe(1);
+  await expect(b.record({ ...input, name: "changed" })).rejects.toThrow(
+    "conflict",
+  );
+  expect(
+    await b.handlerMetrics({
+      eventId: "next",
+      at: 11,
       ok: true,
-    });
-    reporter.record({
-      durationMs: 8,
-      kind: "request",
-      method: "GET",
-      name: "/orders/:id",
-      ok: false,
-      statusCode: 500,
-    });
-    await reporter.flush();
-
-    expect(deliveries).toHaveLength(1);
-    expect(deliveries[0]!.source_id).toBe(
-      "11111111-1111-4111-8111-111111111111",
-    );
-    expect(deliveries[0]!.events.map((event) => event.cursor)).toEqual([1, 2]);
-    expect(deliveries[0]!.events).toMatchObject([
-      { cpu_ms: 3, kind: "handler", name: "createOrder", ok: true },
-      {
-        kind: "request",
-        method: "GET",
-        name: "/orders/:id",
-        ok: false,
-        status_code: 500,
-      },
-    ]);
-    await reporter.dispose();
-  });
-
-  test("keeps a failed batch for an idempotent retry", async () => {
-    const cursors: number[][] = [];
-    let attempts = 0;
-    const reporter = createWorkloadMeterReporter({
-      endpoint: "http://host/v1/workloads/project/meter-events",
-      fetch: async (_input, init) => {
-        attempts += 1;
-        const body = JSON.parse(String(init?.body)) as Delivery;
-        cursors.push(body.events.map((event) => event.cursor));
-        if (attempts === 1) return new Response(null, { status: 503 });
-
-        return new Response(null, { status: 202 });
-      },
-      flushIntervalMs: 60_000,
-      sourceId: "11111111-1111-4111-8111-111111111111",
-      token: "project-scoped-token",
-    });
-    reporter.record({ durationMs: 1, kind: "request", name: "/", ok: true });
-    await expect(reporter.flush()).rejects.toThrow("503");
-    await reporter.flush();
-
-    expect(cursors).toEqual([[1], [1]]);
-    await reporter.dispose();
-  });
+      durationMs: 1,
+      cpuMs: 0,
+    }),
+  ).toBe(2);
+  replies.push(ack(2));
+  await b.dispose();
+  await expect(b.record(input)).rejects.toThrow("closed");
 });
-
-describe("workload metering Elysia plugin", () => {
-  test("reports route templates on success and error paths", async () => {
-    const recorded: Array<Record<string, unknown>> = [];
-    const reporter = {
-      dispose: async () => undefined,
-      flush: async () => undefined,
-      handlerMetrics: () => undefined,
-      record: (event: Record<string, unknown>) => recorded.push(event),
-    };
-    const app = new Elysia()
-      .use(workloadMeterElysia({ reporter }))
-      .get("/projects/:id", ({ params }) => params.id)
-      .get("/failure", () => {
-        throw new Error("boom");
-      });
-
-    expect(
-      (await app.handle(new Request("http://localhost/projects/example")))
-        .status,
-    ).toBe(200);
-    expect(
-      (await app.handle(new Request("http://localhost/failure"))).status,
-    ).toBe(500);
-    await Bun.sleep(0);
-    expect(recorded).toHaveLength(2);
-    expect(recorded[0]).toMatchObject({
-      kind: "request",
-      method: "GET",
-      name: "/projects/:id",
-      ok: true,
-      statusCode: 200,
-    });
-    expect(recorded[1]).toMatchObject({
-      kind: "request",
-      name: "/failure",
-      ok: false,
-      statusCode: 500,
-    });
+test("reject unsafe settings, bad data and capacity overflow without gaps", async () => {
+  await using f = fixture();
+  const options = { ...base, ledger: f.ledger };
+  expect(() =>
+    reporter({ ...options, endpoint: "http://remote/events" }),
+  ).toThrow();
+  let available = false;
+  const r = reporter({
+    ...options,
+    batchSize: 1,
+    maxPending: 1,
+    fetch: async (_, init) =>
+      available
+        ? ack(JSON.parse(String(init?.body)).events[0].cursor)
+        : new Response(null, { status: 401 }),
   });
+  await expect(r.record({ ...input, statusCode: 900 })).rejects.toThrow();
+  await expect(r.record({ ...input, method: "bad" })).rejects.toThrow();
+  expect(await r.record(input)).toBe(1);
+  await expect(r.flush()).rejects.toThrow();
+  await expect(r.record({ ...input, eventId: "2" })).rejects.toThrow("full");
+  available = true;
+  await r.flush();
+  expect(await r.record({ ...input, eventId: "2" })).toBe(2);
+  await r.dispose();
+});
+test("timeout does not advance the durable source", async () => {
+  await using f = fixture();
+  let ok = false;
+  const r = reporter({
+    ...base,
+    ledger: f.ledger,
+    timeoutMs: 15,
+    fetch: async () => (ok ? ack(1) : new Promise<Response>(() => {})),
+  });
+  await r.record(input);
+  await expect(r.flush()).rejects.toThrow();
+  expect(f.db.query("SELECT sent FROM meter_reports").get()).toEqual({
+    sent: 0,
+  });
+  ok = true;
+  await r.dispose();
+});
+test("Elysia records a physical request once, excludes configured routes and omits query strings", async () => {
+  await using f = fixture();
+  let body = "";
+  const r = reporter({
+    ...base,
+    ledger: f.ledger,
+    fetch: async (_, init) => {
+      body = String(init?.body);
+      return ack(1);
+    },
+  });
+  const app = new Elysia()
+    .use(
+      workloadMeterElysia({ reporter: r, exclude: (c) => c.path === "/skip" }),
+    )
+    .get("/a", () => "ok")
+    .get("/skip", () => "skip");
+  await app.handle(new Request("http://localhost/a?secret=1"));
+  await app.handle(new Request("http://localhost/skip"));
+  await Bun.sleep(10);
+  await r.dispose();
+  expect(body).not.toContain("secret");
+  expect(JSON.parse(body).events).toHaveLength(1);
+});
+test("a restarted reporter resumes without waiting for new data", async () => {
+  await using f = fixture();
+  const a = reporter({
+    ...base,
+    ledger: f.ledger,
+    fetch: async () => new Response(null, { status: 500 }),
+  });
+  await a.record(input);
+  await expect(a.dispose()).rejects.toThrow();
+  const sent = Promise.withResolvers<number>();
+  const b = reporter({
+    ...base,
+    ledger: f.ledger,
+    flushIntervalMs: 10,
+    fetch: async (_, init) => {
+      sent.resolve(JSON.parse(String(init?.body)).events[0].cursor);
+      return ack(1);
+    },
+  });
+  expect(await sent.promise).toBe(1);
+  await b.dispose();
 });

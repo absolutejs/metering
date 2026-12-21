@@ -1,3 +1,5 @@
+import type { MeterLedger } from "./ledger";
+import { name, number } from "./events";
 import {
   recordMeteringFailure,
   recordMeteringProblem,
@@ -27,12 +29,9 @@ const METHODS = new Set([
   "POST",
   "PUT",
 ]);
-/* The batch itself is refused, so sending it again can't help. */
-const REJECTED = new Set([400, 413, 422]);
-const MAX_REFUSED = 3;
-
 export type WorkloadMeterInput = {
-  at?: number;
+  at: number;
+  eventId: string;
   bytesIn?: number;
   bytesOut?: number;
   cpuMs?: number;
@@ -66,6 +65,8 @@ export type WorkloadMeterReporter = {
   dispose: () => Promise<void>;
   flush: () => Promise<void>;
   handlerMetrics: (record: {
+    eventId: string;
+    at: number;
     bytesIn?: number;
     bytesOut?: number;
     cpuMs: number;
@@ -74,18 +75,21 @@ export type WorkloadMeterReporter = {
     heapBytes?: number;
     mutationName?: string;
     ok: boolean;
-  }) => void;
-  record: (event: WorkloadMeterInput) => void;
+  }) => Promise<number>;
+  record: (event: WorkloadMeterInput) => Promise<number>;
 };
 
 export type WorkloadMeterReporterOptions = {
+  ledger: MeterLedger;
+  tenant: string;
+  durableIdempotency: true;
+
   batchSize?: number;
   endpoint: string;
   fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   flushIntervalMs?: number;
   maxPending?: number;
-  /** Called when a delivery fails, events are dropped or a value isn't valid.
-   *  Recording never throws: a meter must not fail a request. */
+  /** Failed delivery notifications never expose transport errors. */
   onError?: (error: unknown) => void;
   sourceId: string;
   /** Give up on one delivery after this long and try again. Default 10 s. */
@@ -105,15 +109,6 @@ const positiveInteger = (
   return resolved;
 };
 
-class DeliveryError extends Error {
-  constructor(readonly status: number) {
-    super(`Workload meter delivery failed (${status})`);
-  }
-}
-
-const isRejected = (error: unknown) =>
-  error instanceof DeliveryError && REJECTED.has(error.status);
-
 const cleanName = (name: string) =>
   name.replace(/[^A-Za-z0-9_./:*-]/gu, "_").slice(0, MAX_NAME_LENGTH) ||
   "anonymous";
@@ -126,8 +121,37 @@ const cleanErrorName = (name: string) =>
 export const createWorkloadMeterReporter = (
   options: WorkloadMeterReporterOptions,
 ): WorkloadMeterReporter => {
-  const endpoint = new URL(options.endpoint).toString();
-  if (!options.token) throw new Error("Workload meter token is required");
+  const url = new URL(options.endpoint);
+  if (
+    (url.protocol !== "https:" &&
+      !(
+        url.protocol === "http:" &&
+        ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+      )) ||
+    url.username ||
+    url.password ||
+    url.hash ||
+    url.search
+  )
+    throw Error("Invalid collector endpoint");
+  const endpoint = url.href;
+  const { tenant, ledger, sourceId, token } = options;
+  name(tenant);
+  name(sourceId);
+  if (
+    typeof ledger?.transaction !== "function" ||
+    options.durableIdempotency !== true
+  )
+    throw Error(
+      "Durable reporter storage and collector idempotency are required",
+    );
+  if (
+    typeof token !== "string" ||
+    !token.trim() ||
+    token.trim() !== token ||
+    /[\r\n]/u.test(token)
+  )
+    throw new Error("Workload meter token is required");
   if (!options.sourceId)
     throw new Error("Workload meter source id is required");
   const batchSize = positiveInteger(
@@ -153,161 +177,221 @@ export const createWorkloadMeterReporter = (
   if (batchSize > maxPending)
     throw new Error("batchSize cannot exceed maxPending");
   const request = options.fetch ?? fetch;
-  const pending: Omit<WorkloadMeterWireEvent, "cursor">[] = [];
-  const names = new Set<string>();
-  // Events the collector has. The collector accepts numbers without a gap, so
-  // an event gets its number when it is sent, not when it is recorded.
-  let delivered = 0;
-  let failures = 0;
-  let refused = 0;
-  let full = false;
-  let disposed = false;
+  if (
+    timeoutMs > 2147483647 ||
+    flushIntervalMs > 2147483647 ||
+    batchSize > 10000
+  )
+    throw Error("Invalid delivery bounds");
+  let failures = 0,
+    disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let queue = Promise.resolve();
-  const handleError = (error: unknown) => {
-    try {
-      options.onError?.(error);
-    } catch (hookError) {
-      console.error("[meter] reporter onError threw:", hookError);
-    }
-  };
-  const gauge = () => ({ limit: maxPending, pending: pending.length });
+  let depth = 0;
+  const gauge = () => ({ limit: maxPending, pending: depth });
   const untrack = trackReporter(gauge);
-
-  const retryDelay = () =>
-    failures === 0
-      ? flushIntervalMs
-      : Math.min(
-          LAST_RETRY_MS,
-          Math.max(flushIntervalMs, FIRST_RETRY_MS * 2 ** (failures - 1)),
-        );
+  const handleError = () => {
+    try {
+      void Promise.resolve(
+        options.onError?.(
+          Error("Metering collector did not acknowledge the batch"),
+        ),
+      ).catch(() => {});
+    } catch {}
+  };
   const schedule = () => {
-    if (timer || disposed || pending.length === 0) return;
-    timer = setTimeout(() => {
-      timer = undefined;
-      void flush().catch(handleError);
-    }, retryDelay());
+    if (timer || disposed || !depth) return;
+    timer = setTimeout(
+      () => {
+        timer = undefined;
+        void flush().catch(handleError);
+      },
+      failures
+        ? Math.min(
+            LAST_RETRY_MS,
+            Math.max(flushIntervalMs, FIRST_RETRY_MS * 2 ** (failures - 1)),
+          )
+        : flushIntervalMs,
+    );
     timer.unref?.();
   };
-  const send = async (events: typeof pending) => {
+  const send = async (events: WorkloadMeterWireEvent[]) => {
     const done = startMeteringWait("delivery");
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
-      const response = await request(endpoint, {
-        body: JSON.stringify({
-          events: events.map((event, index) => ({
-            ...event,
-            cursor: delivered + index + 1,
-          })),
-          source_id: options.sourceId,
+      const response = await Promise.race([
+        request(endpoint, {
+          method: "POST",
+          body: JSON.stringify({ source_id: sourceId, events }),
+          headers: {
+            authorization: "Bearer " + token,
+            "content-type": "application/json",
+          },
+          redirect: "error",
+          signal,
         }),
-        headers: {
-          authorization: `Bearer ${options.token}`,
-          "content-type": "application/json",
-        },
-        method: "POST",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!response.ok) throw new DeliveryError(response.status);
+        new Promise<never>((_, reject) =>
+          signal.addEventListener("abort", () => reject(Error("Timeout")), {
+            once: true,
+          }),
+        ),
+      ]);
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => {});
+        throw Object.assign(Error("Collector refused batch"), {
+          status: response.status,
+        });
+      }
+      const reader = response.body?.getReader();
+      if (!reader) throw Error("Missing acknowledgement");
+      let text = "",
+        size = 0;
+      const decoder = new TextDecoder();
+      const abort = () => {
+        void reader.cancel().catch(() => {});
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        for (;;) {
+          signal.throwIfAborted();
+          const part = await reader.read();
+          if (part.done) break;
+          size += part.value.length;
+          if (size > 4096) {
+            abort();
+            throw Error("Oversize acknowledgement");
+          }
+          text += decoder.decode(part.value, { stream: true });
+        }
+        signal.throwIfAborted();
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+      const ack = JSON.parse(text + decoder.decode());
+      if (
+        ack.acknowledgedRequestCursor !== events.at(-1)!.cursor ||
+        ack.source_id !== sourceId
+      )
+        throw Error("Mismatched acknowledgement");
       recordMeteringSuccess("delivery", "collector");
+      recordUsageEvents(events.length, 0);
     } catch (error) {
-      // A refused batch is halved first; only what is left then is a failure.
-      if (events.length === 1 || !isRejected(error))
-        recordMeteringFailure("delivery", "collector", error);
-      throw error;
+      recordMeteringFailure("delivery", "collector", error);
+      throw Error("Collector acknowledgement failed");
     } finally {
       done();
     }
   };
-  /* One event the collector refuses must not hold up the rest: halve the batch
-   * until it is alone, then leave it out. */
+  const backlog = async (max: number) => {
+    const rows = await ledger.transaction(tenant, (q) =>
+      q(
+        "SELECT cursor_id,body,endpoint FROM meter_reports WHERE tenant=? AND source=? AND sent=0 ORDER BY cursor_id LIMIT ?",
+        tenant,
+        sourceId,
+        max,
+      ),
+    );
+    if (rows.some((row) => row.endpoint !== endpoint))
+      throw Error("Collector changed");
+    return rows.map(
+      (row) =>
+        ({
+          ...JSON.parse(String(row.body)),
+          cursor: Number(row.cursor_id),
+        }) as WorkloadMeterWireEvent,
+    );
+  };
   const deliver = async () => {
-    let size = batchSize;
-    while (pending.length > 0) {
-      const events = pending.slice(0, size);
-      try {
-        await send(events);
-      } catch (error) {
-        if (!isRejected(error)) throw error;
-        if (events.length > 1) {
-          size = Math.ceil(events.length / 2);
-          continue;
-        }
-        // Refusing one after another is the collector, not the events: keep
-        // them, and try again later.
-        if (refused >= MAX_REFUSED) throw error;
-        refused += 1;
-        pending.shift();
-        recordUsageEvents(0, 1);
-        handleError(error);
-        size = batchSize;
-        continue;
+    for (let left = maxPending; left > 0; ) {
+      const events = await backlog(Math.min(batchSize, left));
+      left -= events.length;
+      if (!events.length) {
+        depth = 0;
+        return;
       }
-      pending.splice(0, events.length);
-      delivered += events.length;
-      refused = 0;
-      recordUsageEvents(events.length, 0);
-      size = batchSize;
+      await send(events);
+      const hi = events.at(-1)!.cursor;
+      await ledger.transaction(tenant, (q) =>
+        q(
+          "UPDATE meter_reports SET sent=1 WHERE tenant=? AND source=? AND cursor_id<=?",
+          tenant,
+          sourceId,
+          hi,
+        ),
+      );
+      depth = Math.max(0, depth - events.length);
     }
   };
-  const flush = async () => {
+  const writes = new Set<Promise<number>>();
+  const flush = () => {
     if (timer) clearTimeout(timer);
     timer = undefined;
+    const current = [...writes];
     const run = queue
-      .catch(() => undefined)
+      .catch(() => {})
       .then(async () => {
         try {
+          await Promise.allSettled(current);
           await deliver();
           failures = 0;
-          full = false;
         } catch (error) {
-          failures += 1;
+          failures++;
+          depth = Math.max(depth, 1);
           throw error;
         } finally {
           schedule();
         }
       });
     queue = run;
-    await run;
+    return run;
   };
-  const valid = (value: number | undefined, most = Infinity) => {
-    if (value === undefined) return 0;
-    if (Number.isFinite(value) && value >= 0)
-      return Math.min(most, Math.round(value));
-    recordMeteringProblem("values", "reporter", "error");
-    handleError(
-      new Error("Workload meter values must be finite and non-negative"),
-    );
-
-    return 0;
-  };
-  const nameFor = (name: string) => {
-    const clean = cleanName(name);
-    if (names.has(clean)) return clean;
-    if (names.size >= MAX_NAMES) return OTHER_NAMES;
-    names.add(clean);
-
-    return clean;
-  };
-  const record = (input: WorkloadMeterInput) => {
-    if (disposed) return;
-    const method = input.method?.toUpperCase();
-    // The collector has no name for other methods, and no app serves them.
-    if (method !== undefined && !METHODS.has(method)) return;
-    if (pending.length >= maxPending) {
-      recordUsageEvents(0, 1);
-      // Once, not for every event until it recovers.
-      if (!full)
-        handleError(
-          new Error(
-            "Workload meter pending-event limit reached; new events are dropped",
-          ),
-        );
-      full = true;
-      return;
+  const store = async (input: WorkloadMeterInput) => {
+    name(input.eventId);
+    number(input.at);
+    if (
+      input.at > Date.now() ||
+      !["request", "handler"].includes(input.kind) ||
+      typeof input.ok !== "boolean"
+    )
+      throw Error("Invalid diagnostic event");
+    for (const key of Object.keys(input))
+      if (
+        ![
+          "at",
+          "eventId",
+          "bytesIn",
+          "bytesOut",
+          "cpuMs",
+          "durationMs",
+          "errorName",
+          "heapBytes",
+          "kind",
+          "method",
+          "name",
+          "ok",
+          "statusCode",
+        ].includes(key)
+      )
+        throw Error("Unknown diagnostic field");
+    name(input.name);
+    number(input.durationMs, 0, false);
+    if (input.method !== undefined) name(input.method);
+    if (input.errorName !== undefined) name(input.errorName);
+    if (input.statusCode !== undefined) {
+      number(input.statusCode, 100);
+      if (input.statusCode > 599) throw Error("Invalid status");
     }
-    const errorName = input.errorName && cleanErrorName(input.errorName);
-    const at = input.at ?? Date.now();
-    pending.push({
+    const method = input.method?.toUpperCase();
+    if (method && !METHODS.has(method)) throw Error("Invalid method");
+    const valid = (n: number | undefined, max = Number.MAX_SAFE_INTEGER) => {
+      number(n ?? 0, 0, false);
+      return Math.min(Math.round(n ?? 0), max);
+    };
+    const errorName = input.errorName
+      ? cleanErrorName(input.errorName)
+      : undefined;
+    const at = input.at;
+    const payload = {
       ...(input.bytesIn === undefined
         ? {}
         : { bytes_in: valid(input.bytesIn) }),
@@ -323,41 +407,133 @@ export const createWorkloadMeterReporter = (
         : { heap_bytes: valid(input.heapBytes) }),
       kind: input.kind,
       ...(method ? { method } : {}),
-      name: nameFor(input.name),
+      name: cleanName(input.name),
       ok: input.ok,
       ...(input.statusCode === undefined
         ? {}
         : { status_code: input.statusCode }),
+    };
+    const original = new Bun.CryptoHasher("sha256")
+      .update(
+        JSON.stringify(
+          Object.fromEntries(
+            Object.entries(input).sort(([a], [b]) => (a < b ? -1 : 1)),
+          ),
+        ),
+      )
+      .digest("hex");
+    const result = await ledger.transaction(tenant, async (q) => {
+      const [old] = await q(
+        "SELECT * FROM meter_reports WHERE tenant=? AND source=? AND eid=?",
+        tenant,
+        sourceId,
+        input.eventId,
+      );
+      if (old) {
+        if (old.original !== original || old.endpoint !== endpoint)
+          throw Error("Reporter identity conflict");
+        return { cursor: Number(old.cursor_id) };
+      }
+      const [state] = await q(
+        "SELECT cursor_id AS last_cursor,endpoint,(SELECT COUNT(*) FROM meter_reports WHERE tenant=? AND source=? AND sent=0) AS depth FROM meter_reports WHERE tenant=? AND source=? ORDER BY cursor_id DESC LIMIT 1",
+        tenant,
+        sourceId,
+        tenant,
+        sourceId,
+      );
+      if (state?.endpoint && state.endpoint !== endpoint)
+        throw Error("Use a new source for a different endpoint");
+      const pending = Number(state?.depth ?? 0);
+      if (pending >= maxPending) throw Error("Reporter backlog full");
+      const cursor = Number(state?.last_cursor ?? 0) + 1;
+      number(cursor, 1);
+      const names = await q(
+        "SELECT DISTINCT metric FROM meter_reports WHERE tenant=? AND source=? LIMIT 201",
+        tenant,
+        sourceId,
+      );
+      if (
+        names.length >= MAX_NAMES &&
+        !names.some((n) => n.metric === payload.name)
+      )
+        payload.name = OTHER_NAMES;
+      await q(
+        "INSERT INTO meter_reports VALUES(?,?,?,?,?,?,?,?,0)",
+        tenant,
+        sourceId,
+        input.eventId,
+        cursor,
+        endpoint,
+        payload.name,
+        original,
+        JSON.stringify(payload),
+      );
+      return { cursor, pending: pending + 1 };
     });
-    // After a failure the retry's own timer decides, not every new event.
-    if (failures === 0 && pending.length === batchSize)
-      void flush().catch(handleError);
-    else schedule();
+    recordMeteringSuccess("storage", "reporter");
+    if (result.pending) {
+      depth = result.pending;
+      if (!failures && depth === batchSize) void flush().catch(handleError);
+      else schedule();
+    }
+    return result.cursor;
   };
-
+  const record = (input: WorkloadMeterInput) => {
+    if (disposed) return Promise.reject<number>(Error("Reporter closed"));
+    const op = store(structuredClone(input));
+    writes.add(op);
+    void op.then(
+      () => writes.delete(op),
+      (error) => {
+        writes.delete(op);
+        recordUsageEvents(0, 1);
+        recordMeteringFailure("storage", "reporter", error);
+      },
+    );
+    return op;
+  };
+  // Resume any committed backlog even if this process receives no new requests.
+  queue = ledger
+    .transaction(tenant, async (q) => {
+      const [row] = await q(
+        "SELECT COUNT(*) AS n FROM meter_reports WHERE tenant=? AND source=? AND sent=0",
+        tenant,
+        sourceId,
+      );
+      depth = Number(row?.n);
+      schedule();
+    })
+    .catch((error) => {
+      recordUsageEvents(0, 1);
+      recordMeteringFailure("storage", "reporter", error);
+      depth = 1;
+      schedule();
+      handleError();
+    });
   return {
     dispose: async () => {
       disposed = true;
       try {
         await flush();
       } finally {
-        recordUsageEvents(0, pending.length);
         untrack();
       }
     },
     flush,
-    handlerMetrics: (record_) =>
-      record({
-        bytesIn: record_.bytesIn,
-        bytesOut: record_.bytesOut,
-        cpuMs: record_.cpuMs,
-        durationMs: record_.durationMs,
-        errorName: record_.errorName,
-        heapBytes: record_.heapBytes,
-        kind: "handler",
-        name: record_.mutationName ?? "anonymous",
-        ok: record_.ok,
-      }),
     record,
+    handlerMetrics: (r) =>
+      record({
+        eventId: r.eventId,
+        at: r.at,
+        kind: "handler",
+        name: r.mutationName ?? "anonymous",
+        bytesIn: r.bytesIn,
+        bytesOut: r.bytesOut,
+        cpuMs: r.cpuMs,
+        durationMs: r.durationMs,
+        errorName: r.errorName,
+        heapBytes: r.heapBytes,
+        ok: r.ok,
+      }),
   };
 };

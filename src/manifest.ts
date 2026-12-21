@@ -1,16 +1,9 @@
-import {
-  defineImplementation,
-  defineManifest,
-  toolFactory,
-} from "@absolutejs/manifest";
+import { defineManifest, toolFactory } from "@absolutejs/manifest";
 import { Type } from "typebox";
 import type { Meter, MeterOptions } from "./index";
 
 const tool = toolFactory<Meter>();
 
-/* Serializable subset of MeterOptions: budgets + rollingBudgets. `sinks` is
- * instance-valued → the sink slot; `onBreach` and `clock` are function-valued
- * → wiring concerns, never settings. */
 const budgetSchema = Type.Object(
   {
     aiCostMicros: Type.Optional(
@@ -117,23 +110,11 @@ export const manifest = defineManifest<MeterOptions, Meter>()({
     accent: "#8b5cf6",
     category: "infrastructure",
     description:
-      "Per-tenant cost attribution and budget enforcement for multi-tenant runtimes. One meter ingests handler, process-lifecycle, CPU/RSS-observation, and AI-usage events; rolls up infrastructure and model-token cost per tenant; and trips a circuit breaker when a cumulative or sliding-window budget is exceeded. Snapshot/restore survives shard restarts; flushable sinks feed batched exporters.",
+      "Durable per-tenant usage, reviewed adjustments, sealed billing periods and cumulative and rolling budgets.",
     docsUrl: "https://github.com/absolutejs/metering",
     name: "@absolutejs/metering",
     tagline: "Track each customer's usage and stop runaway spend.",
   },
-  implements: [
-    defineImplementation<Record<never, never>>()({
-      contract: "metering/sink",
-      factory: "consoleSink",
-      from: "@absolutejs/metering",
-      title: "Server console",
-      wiring: {
-        code: "consoleSink",
-        imports: [{ from: "@absolutejs/metering", names: ["consoleSink"] }],
-      },
-    }),
-  ],
   settings: Type.Object({
     budgets: Type.Optional(
       Type.Record(Type.String(), budgetSchema, {
@@ -150,14 +131,6 @@ export const manifest = defineManifest<MeterOptions, Meter>()({
       }),
     ),
   }),
-  slots: {
-    sink: {
-      configPath: "sinks",
-      contract: "metering/sink",
-      description: "Where your usage events are exported",
-      known: ["@absolutejs/metering#console"],
-    },
-  },
   tools: {
     budget_status: tool.runtime({
       annotations: { readOnlyHint: true },
@@ -170,35 +143,39 @@ export const manifest = defineManifest<MeterOptions, Meter>()({
       },
       description:
         "One tenant's budget position: configured cumulative and rolling budgets, current usage, and whether the circuit breaker is tripped.",
-      handler: ({ tenant }, meter) =>
+      handler: async ({ tenant }, meter) =>
         JSON.stringify({
           budget: meter.budget(tenant),
           rollingBudgets: meter.rollingFor(tenant),
-          tripped: meter.tripped(tenant),
-          usage: meter.usage(tenant),
+          tripped: await meter.tripped(tenant),
+          usage: await meter.usage(tenant),
         }),
       input: Type.Object({
         tenant: Type.String({ minLength: 1 }),
       }),
     }),
-    list_tenants: tool.runtime({
+    usage_issues: tool.runtime({
       annotations: { readOnlyHint: true },
       authorization: {
         approval: "never",
         audience: "admin",
         effects: ["read"],
         requiredScopes: ["metering:read"],
+        resource: { idField: "tenant", type: "tenant-meter" },
       },
       description:
-        "List every tenant id that has recorded usage since the meter started (or since its last restore).",
-      handler: (_input, meter) => {
-        const tenants = meter.tenants();
-
-        return tenants.length === 0
-          ? "no tenants have recorded usage"
-          : JSON.stringify(tenants);
-      },
-      input: Type.Object({}),
+        "List up to 200 unresolved usage issues after a tenant sequence.",
+      handler: async ({ tenant, after }, meter) =>
+        JSON.stringify(
+          (await meter.issues(tenant, after)).map(({ sequence, issue }) => ({
+            sequence,
+            issue,
+          })),
+        ),
+      input: Type.Object({
+        tenant: Type.String({ minLength: 1 }),
+        after: Type.Optional(Type.Integer({ minimum: 0 })),
+      }),
     }),
     reset_breaker: tool.runtime({
       annotations: { idempotentHint: true },
@@ -212,13 +189,13 @@ export const manifest = defineManifest<MeterOptions, Meter>()({
         reversible: false,
       },
       description:
-        "Re-close a tripped tenant's circuit breaker so its traffic is allowed again. Usage totals are kept — the breaker re-trips on the next recorded event if a cumulative budget is still exceeded.",
-      handler: ({ tenant }, meter) => {
-        meter.reset(tenant);
-
-        return `breaker reset for tenant "${tenant}"`;
-      },
+        "Start a cumulative budget period. Preserve rolling limits and history. The host must authenticate the actor and approve the reset ID.",
+      handler: async (input, meter) =>
+        JSON.stringify({ sequence: await meter.reset(input) }),
       input: Type.Object({
+        actor: Type.String({ minLength: 1 }),
+        reason: Type.String({ minLength: 1 }),
+        id: Type.String({ minLength: 1 }),
         tenant: Type.String({ minLength: 1 }),
       }),
     }),
@@ -233,8 +210,8 @@ export const manifest = defineManifest<MeterOptions, Meter>()({
       },
       description:
         "One tenant's usage roll-up: requests, errors, infrastructure usage, AI tokens/cost, peak heap/RSS, and spawn count.",
-      handler: ({ tenant }, meter) => {
-        const usage = meter.usage(tenant);
+      handler: async ({ tenant }, meter) => {
+        const usage = await meter.usage(tenant);
 
         return usage === null
           ? `no usage recorded for tenant "${tenant}"`
@@ -248,11 +225,17 @@ export const manifest = defineManifest<MeterOptions, Meter>()({
   wiring: [
     {
       description:
-        "Feed it handler/process/observation/ai events with meter.record(...) and gate tenant traffic with meter.allow(tenant). Wire an onBreach callback in code for breach alerts.",
+        "Feed it handler/process/observation/ai events with await meter.record(...) and gate tenant traffic with await meter.allow(tenant). Wire an onBreach callback in code for breach alerts.",
       id: "default",
       server: {
-        code: "const meter = createMeter({ sinks: [${slot.sink}], ...${settings} });",
-        imports: [{ from: "@absolutejs/metering", names: ["createMeter"] }],
+        code: "const meter = createMeter({ ...${settings}, ledger: createSqliteMeterLedger(new Database('usage.sqlite')) });",
+        imports: [
+          {
+            from: "@absolutejs/metering",
+            names: ["createMeter", "createSqliteMeterLedger"],
+          },
+          { from: "bun:sqlite", names: ["Database"] },
+        ],
         placement: "module-scope",
       },
       title: "Create the meter",

@@ -246,7 +246,7 @@ export const createMeteringHealthChecks = (
     {
       impact: "degraded",
       summary:
-        "Usage isn't reaching the host that collects it. It waits here, and is dropped once the queue is full.",
+        "Usage isn't reaching the host that collects it. It waits here, and new writes are rejected once the queue is full.",
       title: "Sending usage to the host",
     },
     () =>
@@ -261,7 +261,7 @@ export const createMeteringHealthChecks = (
     {
       impact: "degraded",
       summary:
-        "Some usage was dropped for good, so bills and reports come out too low.",
+        "Check rejected writes and retry them using the original identity.",
       title: "Lost usage",
     },
     () => {
@@ -269,11 +269,15 @@ export const createMeteringHealthChecks = (
       const share = failed / Math.max(1, failed + ok);
       const observed = { kept: ok, lost: failed, lostPercent: percent(share) };
       if (failed === 0)
-        return verdict("pass", "No usage was lost in the last hour", observed);
+        return verdict(
+          "pass",
+          "No ingestion failures reported in the last hour",
+          observed,
+        );
 
       return verdict(
         failed + ok >= MANY_TO_JUDGE && share >= BROKEN_SHARE ? "fail" : "warn",
-        `${plural(failed, "usage event")} lost in the last hour`,
+        `${plural(failed, "usage event")} rejected in the last hour`,
         observed,
       );
     },
@@ -284,7 +288,7 @@ export const createMeteringHealthChecks = (
     {
       impact: "degraded",
       summary:
-        "Usage is waiting to be sent faster than it goes out. When the queue is full, new usage is dropped.",
+        "Usage is waiting to be sent faster than it goes out. When the queue is full, new writes are rejected.",
       title: "Usage waiting to be sent",
     },
     () => {
@@ -341,8 +345,7 @@ export const createMeteringHealthChecks = (
     "metering_values",
     {
       impact: "degraded",
-      summary:
-        "Something reports usage that isn't a number. It counts as zero, so that usage isn't billed.",
+      summary: "Invalid usage is rejected before it can change billing.",
       title: "Usage values",
     },
     () => {
@@ -355,7 +358,7 @@ export const createMeteringHealthChecks = (
       return bad > 0
         ? verdict(
             "warn",
-            `${plural(bad, "usage value")} in the last ${windowMs / MINUTE} min wasn't a number and counted as zero`,
+            `${plural(bad, "usage value")} in the last ${windowMs / MINUTE} min was invalid and rejected`,
             { invalid: bad },
           )
         : verdict("pass", "Usage values are numbers", { invalid: 0 });

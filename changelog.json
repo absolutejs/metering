@@ -5,6 +5,41 @@
 		{
 			"changes": [
 				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Configure a ledger, await all writes and authoritative reads, migrate sinks to destinations, replace list_tenants with scoped usage_issues and supply approved reset details. See the 0.10 migration guide.",
+						"manual": true
+					},
+					"summary": "Require durable scoped usage, reviewed delivery and exact diagnostic acknowledgements",
+					"symbols": [
+						"createMeter",
+						"Meter",
+						"MeterEvent",
+						"MeterOptions",
+						"MeterSink",
+						"MeterSinkObject",
+						"MeterSnapshot",
+						"Clock",
+						"consoleSink",
+						"createDurableSink",
+						"DurableSink",
+						"DurableSinkWriter",
+						"DurableSinkOptions",
+						"ObservationMeterEvent",
+						"createWorkloadMeterReporter",
+						"WorkloadMeterReporter",
+						"WorkloadMeterReporterOptions",
+						"WorkloadMeterInput",
+						"manifest"
+					]
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.10.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "`dispose()` waits for sinks that are still writing.",
 					"symbols": [

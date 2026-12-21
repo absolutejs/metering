@@ -27,7 +27,7 @@ const nameOf = (context: MeterContext, status: number) => {
   if (context.route) return context.route;
   if (status === NOT_FOUND) return "unmatched";
 
-  return context.path ?? new URL(context.request.url).pathname;
+  return "unmatched";
 };
 
 export const workloadMeterElysia = (options: WorkloadMeterElysiaOptions) => {
@@ -38,7 +38,7 @@ export const workloadMeterElysia = (options: WorkloadMeterElysiaOptions) => {
       if (options.exclude && (await options.exclude(context))) return;
       starts.set(context.request, performance.now());
     })
-    .onAfterResponse((context) => {
+    .onAfterResponse(async (context) => {
       const startedAt = starts.get(context.request);
       if (startedAt === undefined) return;
       starts.delete(context.request);
@@ -46,8 +46,10 @@ export const workloadMeterElysia = (options: WorkloadMeterElysiaOptions) => {
       const contentLength = Number(
         context.request.headers.get("content-length") ?? "",
       );
-      options.reporter.record({
-        ...(Number.isFinite(contentLength) && contentLength > 0
+      await options.reporter.record({
+        eventId: crypto.randomUUID(),
+        at: Date.now(),
+        ...(Number.isSafeInteger(contentLength) && contentLength > 0
           ? { bytesIn: contentLength }
           : {}),
         durationMs: performance.now() - startedAt,
