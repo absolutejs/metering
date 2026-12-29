@@ -5,6 +5,19 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Record the HTTP status of a returned Elysia Response instead of reporting a default 200 for server errors.",
+					"symbols": [
+						"workloadMeterElysia"
+					]
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.10.2"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "Ship offline metering diagnostics through the ./diagnostics export for Doctor 0.147.0 and later."
 				}

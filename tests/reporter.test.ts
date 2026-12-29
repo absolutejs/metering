@@ -159,3 +159,30 @@ test("a restarted reporter resumes without waiting for new data", async () => {
   expect(await sent.promise).toBe(1);
   await b.dispose();
 });
+test("Elysia records the returned Response status and route template", async () => {
+  const events: unknown[] = [];
+  const app = new Elysia()
+    .use(
+      workloadMeterElysia({
+        reporter: {
+          record: async (event) => events.push(event),
+          handlerMetrics: async () => 1,
+          flush: async () => {},
+          dispose: async () => {},
+        },
+      }),
+    )
+    .get("/resource/:id", () => new Response("unavailable", { status: 503 }));
+  const response = await app.handle(
+    new Request("http://localhost/resource/private?key=secret"),
+  );
+  await Bun.sleep(10);
+  expect(response.status).toBe(503);
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({
+    statusCode: 503,
+    ok: false,
+    name: "/resource/:id",
+  });
+  expect(JSON.stringify(events)).not.toContain("private");
+});

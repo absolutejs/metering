@@ -42,7 +42,10 @@ export const workloadMeterElysia = (options: WorkloadMeterElysiaOptions) => {
       const startedAt = starts.get(context.request);
       if (startedAt === undefined) return;
       starts.delete(context.request);
-      const status = statusCode(context.set?.status);
+      const status =
+        context.responseValue instanceof Response
+          ? context.responseValue.status
+          : statusCode(context.set?.status);
       const contentLength = Number(
         context.request.headers.get("content-length") ?? "",
       );
