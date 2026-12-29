@@ -5,6 +5,19 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Review durable ledgers, usage events, budgets, delivery reviews, collector calls, Elysia and health in Doctor.",
+					"symbols": [
+						"createMeter"
+					]
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.10.3"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Record the HTTP status of a returned Elysia Response instead of reporting a default 200 for server errors.",
 					"symbols": [
